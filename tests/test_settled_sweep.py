@@ -76,12 +76,15 @@ class FakeCur:
     def __init__(self, conn): self.conn = conn
     def __enter__(self): return self
     def __exit__(self, *a): return False
-    def execute(self, sql, params=None): self.sql = sql
+    def execute(self, sql, params=None):
+        self.sql = sql
+        self.params = params
+        self.conn.executed.append((sql, params))
     def fetchall(self): return [("EV1", "SER1")]
 
 
 class FakeConn:
-    def __init__(self): self.commits = 0
+    def __init__(self): self.commits = 0; self.executed = []
     def cursor(self): return FakeCur(self)
     def commit(self): self.commits += 1
 
@@ -151,3 +154,36 @@ def test_run_reconnects_and_advances_cursor_per_chunk(monkeypatch):
     # since = cursor - 2h -> 32h window -> 3 chunks; chunk 2 retried once after reconnect
     assert len(set_calls) == 3 and attempts["n"] == 4 and len(opened) == 2
     assert set_calls == sorted(set_calls) and set_calls[0] == cursor - timedelta(hours=2) + timedelta(hours=12)
+
+
+def test_lookup_series_scopes_to_needed_tickers_and_caches():
+    conn = FakeConn()
+    cache = {}
+    ss.lookup_series(conn, ["EV1", "EV1", "", None], cache)
+    assert cache == {"EV1": "SER1"}
+    assert len(conn.executed) == 1
+    sql, params = conn.executed[0]
+    assert "event_ticker = any" in sql
+    assert "where series_ticker is not null" not in sql.replace("and series_ticker is not null", "")
+    # scoped: any(%s) of the needed tickers, not a full-table select
+    assert "where event_ticker = any(%s)" in sql
+    assert params == (["EV1"],)
+    ss.lookup_series(conn, ["EV1"], cache)
+    assert len(conn.executed) == 1  # cached, no second query
+
+
+def test_event_series_map_no_longer_full_table_scans():
+    import pytest
+    with pytest.raises(RuntimeError, match="lookup_series"):
+        ss.event_series_map(FakeConn())
+
+
+def test_lookup_series_is_not_the_full_table_scan():
+    conn = FakeConn()
+    ss.lookup_series(conn, ["EV1", "EV2"], {})
+    sql = " ".join(conn.executed[0][0].lower().split())
+    assert "from events" in sql
+    assert "where event_ticker = any(%s)" in sql
+    # Old crash query was: select ... from events where series_ticker is not null
+    assert "where series_ticker is not null" not in sql
+    assert "and series_ticker is not null" in sql

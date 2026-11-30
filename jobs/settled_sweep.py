@@ -226,16 +226,39 @@ def plan_chunks(since: datetime, until: datetime, chunk: timedelta = CHUNK
     return out or [(since, until)]
 
 
-def event_series_map(conn) -> dict[str, str]:
+def lookup_series(conn, event_tickers, cache: dict) -> None:
+    """Fill `cache` with event_ticker -> series_ticker (None when unknown) for the
+    given tickers not already cached. Index-only lookup of this chunk's events
+    (ev_ticker_series_cov when present); never SELECT the whole events table.
+    The 2026-11-30 crash was QueryCanceled (statement_timeout 120s) after five
+    retries of `select event_ticker, series_ticker from events where series_ticker
+    is not null` on a multi-million-row events table.
+    """
+    need = sorted({t for t in event_tickers if t and t not in cache})
+    if not need:
+        return
     with conn.cursor() as cur:
-        cur.execute("select event_ticker, series_ticker from events where series_ticker is not null")
-        return dict(cur.fetchall())
+        cur.execute(
+            "select event_ticker, series_ticker from events "
+            "where event_ticker = any(%s) and series_ticker is not null",
+            (need,),
+        )
+        found = dict(cur.fetchall())
+    for t in need:
+        cache[t] = found.get(t)
+
+
+# Kept for any external caller/tests. Do not use in the sweep: it scans all events.
+def event_series_map(conn) -> dict[str, str]:
+    raise RuntimeError(
+        "event_series_map full-table scan removed; use lookup_series for a chunk's tickers"
+    )
 
 
 def sweep_chunk(conn, client: KalshiClient, lo: datetime, hi: datetime, page_cap: int,
                 done: set[str], label: str = "") -> tuple[int, int]:
     """One settlement-time window. Same logic as the original single-pass sweep."""
-    ev_map = event_series_map(conn)
+    ev_cache: dict[str, str | None] = {}
     fee_mults = tape.fee_multipliers(conn)
     conn.commit()  # never sit idle in transaction across API calls
     WATCHDOG.touch(f"{label} loaded maps")
@@ -246,7 +269,10 @@ def sweep_chunk(conn, client: KalshiClient, lo: datetime, hi: datetime, page_cap
                                  max_settled_ts=int(hi.timestamp())):
         if m.get("status") not in mappers.TERMINAL_STATUSES:  # D4
             continue
-        st = ev_map.get(m.get("event_ticker"))
+        et = m.get("event_ticker")
+        if et and et not in ev_cache:
+            lookup_series(conn, [et], ev_cache)
+        st = ev_cache.get(et)
         vol = float(m.get("volume_fp") or 0)
 
         # Storage lever, default ON (see README > Storage).
